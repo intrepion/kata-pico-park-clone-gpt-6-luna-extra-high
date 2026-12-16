@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 const port = process.env.ARCADE_CI_PORT || '4173';
 (async () => {
-  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const chromiumSandbox = process.env.COVERAGE_LOCAL_SANDBOX === '1';
+  const browser = await chromium.launch({ headless: true, chromiumSandbox, args: chromiumSandbox ? [] : ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const failures = [];
   page.on('pageerror', error => failures.push(error.message));

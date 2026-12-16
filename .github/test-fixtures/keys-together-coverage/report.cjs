@@ -27,19 +27,27 @@ const time = new Date('2026-01-01T12:00:00Z');
 async function run(){
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const url = 'http://127.0.0.1:'+server.address().port+'/';
-  const browser = await chromium.launch();
-  async function scenario(test,{saved, blocked, random=0}={}){
+  const browser = await chromium.launch({chromiumSandbox:process.env.COVERAGE_LOCAL_SANDBOX==="1"});
+  async function scenario(test,{random=0,startupIssue=null,expectedErrors=[],pixelRatio}={}){
     const page=await browser.newPage();
     try{
        page.setDefaultTimeout(5500);await page.route('**/*',route=>route.request().url().startsWith(url)?route.continue():route.abort());
       const errors=[]; page.on('pageerror',error=>errors.push(error.message));
       await page.clock.install({time});
-      await page.addInitScript(({random})=>{
+      await page.addInitScript(({random,startupIssue,pixelRatio})=>{
         Math.random=()=>random;
-      },{random});
-      await page.goto(url);
+        if(startupIssue==='context') HTMLCanvasElement.prototype.getContext=()=>null;
+        if(pixelRatio!==undefined) Object.defineProperty(window,'devicePixelRatio',{value:pixelRatio,configurable:true});
+      },{random,startupIssue,pixelRatio});
+      if(startupIssue==='canvas') await page.route(url, route=>route.fulfill({
+        contentType:'text/html',
+        body:assets['/'][1].toString().replace('id="game"','id="missing-game"'),
+      }));
+      const ready=page.goto(url);
+      if(expectedErrors.length) await Promise.all([ready,page.waitForEvent('pageerror')]);
+      else await ready;
       await test(page);
-      assert.deepEqual(errors,[]);
+      assert.deepEqual(errors,expectedErrors);
       map.merge(await page.evaluate(()=>globalThis.__coverage__));
     }finally{await page.close();}
   }
@@ -110,6 +118,76 @@ async function run(){
       await page.keyboard.press('Escape');
       assert.equal(await page.locator('#menu-card').isVisible(),true);
     });
+    await scenario(async page=>{
+      await page.locator('#restart-button').click();
+      assert.equal(await page.locator('#menu-card').isVisible(),true);
+      await page.locator('[data-players="3"]').click();
+      await page.locator('#start-button').click();
+      assert.equal(await page.evaluate(()=>window.coverageState.players.length),3);
+      await page.evaluate(()=>{
+        const s=window.coverageState;
+        s.players[0].x=s.level.key.x;
+        s.players[0].y=s.level.key.y;
+      });
+      await page.waitForFunction(()=>window.coverageState.collected);
+      await page.evaluate(()=>{
+        const s=window.coverageState;
+        s.players.forEach(p=>Object.assign(p,{x:s.level.exit.x+20,y:480-p.h,vx:0,vy:0}));
+      });
+      await page.waitForFunction(()=>window.coverageState.mode==='won');
+      await page.locator('#restart-button').click();
+      assert.equal(await page.evaluate(()=>window.coverageState.mode),'playing');
+      assert.equal(await page.evaluate(()=>window.coverageState.collected),false);
+      await page.evaluate(()=>{
+        const s=window.coverageState;
+        Object.assign(s.players[0],{x:s.level.key.x,y:s.level.key.y,vx:0,vy:0});
+      });
+      await page.waitForFunction(()=>window.coverageState.collected);
+      await page.evaluate(()=>{
+        const s=window.coverageState;
+        s.players.forEach(p=>Object.assign(p,{x:s.level.exit.x+20,y:480-p.h,vx:0,vy:0}));
+      });
+      await page.locator('#result-button').click();
+      assert.equal(await page.evaluate(()=>window.coverageState.levelIndex),1);
+      await page.evaluate(()=>{
+        const s=window.coverageState,g=s.level.gate;
+        Object.assign(s.players[0],{x:g.x+g.w+1,y:480-s.players[0].h,vx:0,vy:0});
+      });
+      await page.keyboard.down('a');
+      await page.clock.runFor(66);
+      await page.keyboard.up('a');
+      assert.equal(await page.evaluate(()=>window.coverageState.players[0].x),705);
+      await page.evaluate(()=>{
+        const s=window.coverageState,g=s.level.gate,p=s.players[0];
+        Object.assign(p,{x:g.x+1,y:g.y-p.h-4,vx:0,vy:3});
+      });
+      await page.clock.runFor(150);
+      assert.equal(await page.evaluate(()=>window.coverageState.players[0].y+window.coverageState.players[0].h),250);
+      assert.equal(await page.evaluate(()=>window.coverageState.level.gate.open),false);
+      const refused=await page.evaluate(()=>{
+        const event=new KeyboardEvent('keydown',{code:'ArrowUp',cancelable:true,repeat:true});
+        window.dispatchEvent(event);
+        return {canceled:event.defaultPrevented,grounded:window.coverageState.players[0].grounded};
+      });
+      assert.deepEqual(refused,{canceled:true,grounded:true});
+      await page.keyboard.press('Escape');
+      const allowed=await page.evaluate(()=>{
+        const event=new KeyboardEvent('keydown',{code:'ArrowLeft',cancelable:true});
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+      });
+      assert.equal(allowed,false);
+      const scale=await page.locator('#game').evaluate(canvas=>({
+        width:canvas.width,css:Math.round(canvas.getBoundingClientRect().width),
+      }));
+      assert.equal(scale.width,scale.css);
+    },{pixelRatio:0});
+    for(const [startupIssue,message] of [['canvas','Unexpected element #game'],['context','Canvas 2D is unavailable']]){
+      await scenario(async page=>{
+        assert.equal(await page.evaluate(()=>typeof window.coverageState),'undefined');
+      },{startupIssue,expectedErrors:[message]});
+    }
+    if(process.env.COVERAGE_OUTPUT) fs.writeFileSync(process.env.COVERAGE_OUTPUT,JSON.stringify(map.toJSON()));
     console.log(JSON.stringify(map.getCoverageSummary().toJSON(),null,2));
   }finally{await browser.close();}
 }
